@@ -1,0 +1,427 @@
+# requirements.txt
+fastapi==0.104.1
+uvicorn[standard]==0.24.0
+vllm==0.2.7
+torch>=2.0.0
+transformers>=4.30.0
+pydantic==2.4.2
+python-multipart==0.0.6
+
+---
+
+# docker-compose.yml
+version: '3.8'
+
+services:
+  vllm-chatbot:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      - CUDA_VISIBLE_DEVICES=0  # Adjust based on your GPU setup
+    volumes:
+      - ./models:/app/models  # For local model storage
+      - ~/.cache/huggingface:/root/.cache/huggingface  # HF cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  nginx:
+    image: nginx:alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf
+      - ./static:/var/www/html
+      - ./ssl:/etc/nginx/ssl  # For SSL certificates
+    depends_on:
+      - vllm-chatbot
+    restart: unless-stopped
+
+---
+
+# Dockerfile
+FROM nvidia/cuda:11.8-runtime-ubuntu22.04
+
+# Set environment variables
+ENV DEBIAN_FRONTEND=noninteractive
+ENV PYTHONUNBUFFERED=1
+
+# Install system dependencies
+RUN apt-get update && apt-get install -y \
+    python3 \
+    python3-pip \
+    python3-dev \
+    git \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Set working directory
+WORKDIR /app
+
+# Copy requirements first for better caching
+COPY requirements.txt .
+
+# Install Python dependencies
+RUN pip3 install --no-cache-dir -r requirements.txt
+
+# Copy application code
+COPY vllm_server.py .
+
+# Create models directory
+RUN mkdir -p /app/models
+
+# Expose port
+EXPOSE 8000
+
+# Health check
+HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
+  CMD curl -f http://localhost:8000/health || exit 1
+
+# Start command
+CMD ["python3", "vllm_server.py"]
+
+---
+
+# nginx.conf
+events {
+    worker_connections 1024;
+}
+
+http {
+    include       /etc/nginx/mime.types;
+    default_type  application/octet-stream;
+
+    # Logging
+    access_log /var/log/nginx/access.log;
+    error_log /var/log/nginx/error.log;
+
+    # Gzip compression
+    gzip on;
+    gzip_vary on;
+    gzip_min_length 10240;
+    gzip_proxied any;
+    gzip_comp_level 6;
+    gzip_types
+        text/plain
+        text/css
+        text/xml
+        text/javascript
+        application/javascript
+        application/xml+rss
+        application/json;
+
+    # Rate limiting
+    limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
+
+    # Upstream backend
+    upstream vllm_backend {
+        server vllm-chatbot:8000;
+    }
+
+    server {
+        listen 80;
+        server_name localhost;
+
+        # Security headers
+        add_header X-Frame-Options "SAMEORIGIN" always;
+        add_header X-XSS-Protection "1; mode=block" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "no-referrer-when-downgrade" always;
+
+        # Static files
+        location / {
+            root /var/www/html;
+            index index.html;
+            try_files $uri $uri/ =404;
+        }
+
+        # API proxy
+        location /v1/ {
+            limit_req zone=api burst=20 nodelay;
+            
+            proxy_pass http://vllm_backend;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+            
+            # Streaming support
+            proxy_buffering off;
+            proxy_cache off;
+            proxy_read_timeout 300s;
+            proxy_connect_timeout 75s;
+        }
+
+        # Health check
+        location /health {
+            proxy_pass http://vllm_backend/health;
+            proxy_set_header Host $host;
+        }
+    }
+}
+
+---
+
+# kubernetes.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-chatbot
+  labels:
+    app: vllm-chatbot
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vllm-chatbot
+  template:
+    metadata:
+      labels:
+        app: vllm-chatbot
+    spec:
+      containers:
+      - name: vllm-chatbot
+        image: vllm-chatbot:latest
+        ports:
+        - containerPort: 8000
+        env:
+        - name: CUDA_VISIBLE_DEVICES
+          value: "0"
+        resources:
+          requests:
+            nvidia.com/gpu: 1
+            memory: "8Gi"
+            cpu: "2"
+          limits:
+            nvidia.com/gpu: 1
+            memory: "16Gi"
+            cpu: "4"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 60
+          periodSeconds: 30
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        volumeMounts:
+        - name: model-cache
+          mountPath: /root/.cache/huggingface
+      volumes:
+      - name: model-cache
+        persistentVolumeClaim:
+          claimName: model-cache-pvc
+      nodeSelector:
+        accelerator: nvidia-tesla-gpu
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-chatbot-service
+spec:
+  selector:
+    app: vllm-chatbot
+  ports:
+  - protocol: TCP
+    port: 8000
+    targetPort: 8000
+  type: ClusterIP
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: model-cache-pvc
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 50Gi
+
+---
+
+# deploy.sh
+#!/bin/bash
+
+set -e
+
+echo "🚀 Starting vLLM GPT-OSS Chatbot Deployment"
+
+# Configuration
+MODEL_NAME=${MODEL_NAME:-"microsoft/DialoGPT-medium"}
+PORT=${PORT:-8000}
+DOCKER_IMAGE=${DOCKER_IMAGE:-"vllm-chatbot:latest"}
+
+# Check for GPU
+if ! nvidia-smi &> /dev/null; then
+    echo "⚠️  Warning: NVIDIA GPU not detected. Performance may be limited."
+fi
+
+# Create necessary directories
+mkdir -p models static ssl
+
+# Copy frontend to static directory
+echo "📁 Setting up static files..."
+cp chatbot.html static/index.html
+
+# Build Docker image
+echo "🔨 Building Docker image..."
+docker build -t $DOCKER_IMAGE .
+
+# Deploy with Docker Compose
+echo "🐳 Starting services with Docker Compose..."
+docker-compose up -d
+
+# Wait for services to be ready
+echo "⏳ Waiting for services to start..."
+for i in {1..30}; do
+    if curl -sf http://localhost/health > /dev/null; then
+        echo "✅ Services are ready!"
+        break
+    fi
+    sleep 2
+done
+
+echo "🎉 Deployment complete!"
+echo "📱 Web Interface: http://localhost"
+echo "🔌 API Endpoint: http://localhost/v1/chat/completions"
+echo "💊 Health Check: http://localhost/health"
+
+# Show logs
+echo "📋 Showing recent logs..."
+docker-compose logs --tail=20
+
+---
+
+# production.py
+"""
+Production-ready vLLM server with advanced features
+"""
+
+import os
+import asyncio
+import logging
+from typing import Optional
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
+from prometheus_client import Counter, Histogram, generate_latest
+from prometheus_client.openmetrics.exposition import CONTENT_TYPE_LATEST
+import time
+
+# Import our base server
+from vllm_server import *
+
+# Metrics
+REQUEST_COUNT = Counter('vllm_requests_total', 'Total requests', ['method', 'endpoint'])
+REQUEST_DURATION = Histogram('vllm_request_duration_seconds', 'Request duration')
+GENERATION_DURATION = Histogram('vllm_generation_duration_seconds', 'Generation duration')
+
+# Enhanced configuration
+class Config:
+    MODEL_NAME = os.getenv("MODEL_NAME", "microsoft/DialoGPT-medium")
+    MAX_MODEL_LEN = int(os.getenv("MAX_MODEL_LEN", "2048"))
+    GPU_MEMORY_UTILIZATION = float(os.getenv("GPU_MEMORY_UTILIZATION", "0.8"))
+    TENSOR_PARALLEL_SIZE = int(os.getenv("TENSOR_PARALLEL_SIZE", "1"))
+    HOST = os.getenv("HOST", "0.0.0.0")
+    PORT = int(os.getenv("PORT", "8000"))
+    LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
+    TRUSTED_HOSTS = os.getenv("TRUSTED_HOSTS", "*").split(",")
+
+# Configure logging
+logging.basicConfig(
+    level=getattr(logging, Config.LOG_LEVEL),
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Startup
+    logger.info(f"Starting vLLM engine with model: {Config.MODEL_NAME}")
+    await create_engine(Config.MODEL_NAME)
+    logger.info("Engine initialized successfully")
+    yield
+    # Shutdown
+    logger.info("Shutting down...")
+
+# Create production app with lifespan
+prod_app = FastAPI(
+    title="vLLM GPT Chatbot API - Production",
+    version="1.0.0",
+    lifespan=lifespan
+)
+
+# Add production middleware
+prod_app.add_middleware(GZipMiddleware, minimum_size=1000)
+prod_app.add_middleware(
+    TrustedHostMiddleware, 
+    allowed_hosts=Config.TRUSTED_HOSTS
+)
+prod_app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Metrics middleware
+@prod_app.middleware("http")
+async def metrics_middleware(request, call_next):
+    start_time = time.time()
+    REQUEST_COUNT.labels(method=request.method, endpoint=request.url.path).inc()
+    
+    response = await call_next(request)
+    
+    REQUEST_DURATION.observe(time.time() - start_time)
+    return response
+
+# Include all routes from base app
+for route in app.routes:
+    prod_app.routes.append(route)
+
+@prod_app.get("/metrics")
+async def metrics():
+    """Prometheus metrics endpoint"""
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+@prod_app.get("/readiness")
+async def readiness():
+    """Kubernetes readiness probe"""
+    if engine is None:
+        raise HTTPException(status_code=503, detail="Engine not ready")
+    return {"status": "ready"}
+
+@prod_app.get("/liveness")  
+async def liveness():
+    """Kubernetes liveness probe"""
+    return {"status": "alive"}
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(
+        "production:prod_app",
+        host=Config.HOST,
+        port=Config.PORT,
+        workers=1,  # vLLM doesn't support multiple workers
+        log_level=Config.LOG_LEVEL.lower(),
+        access_log=True
+    )
